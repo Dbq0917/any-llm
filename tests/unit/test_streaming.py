@@ -338,3 +338,249 @@ def test_completion_is_reused_until_a_chunk_is_added() -> None:
     accumulator.add(make_chunk(choices=False, usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}))
     assert accumulator.completion is not completion
     assert accumulator.completion.usage is not None
+
+
+def test_usage_breakdown_details_from_earlier_chunks_are_not_lost() -> None:
+    chunks = [
+        make_chunk(
+            {"content": "cached prefix"},
+            usage={
+                "prompt_tokens": 100,
+                "completion_tokens": 0,
+                "total_tokens": 100,
+                "prompt_tokens_details": {"cached_tokens": 64},
+            },
+        ),
+        make_chunk(
+            {"content": " with reasoning"},
+            usage={
+                "prompt_tokens": 130,
+                "completion_tokens": 20,
+                "total_tokens": 150,
+                "prompt_tokens_details": {"cached_tokens": 64},
+                "completion_tokens_details": {"reasoning_tokens": 5},
+            },
+        ),
+        make_chunk({"content": " done"}, finish_reason="stop"),
+        make_chunk(
+            choices=False,
+            usage={"prompt_tokens": 130, "completion_tokens": 24, "total_tokens": 154},
+        ),
+    ]
+
+    usage = accumulate_chunks(chunks).usage
+
+    assert usage is not None
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (130, 24, 154)
+    assert usage.total_tokens == usage.prompt_tokens + usage.completion_tokens
+    assert usage.prompt_tokens_details is not None
+    assert usage.prompt_tokens_details.cached_tokens == 64
+    assert usage.completion_tokens_details is not None
+    assert usage.completion_tokens_details.reasoning_tokens == 5
+
+
+def test_cumulative_usage_counters_are_not_summed_across_chunks() -> None:
+    chunks = [
+        make_chunk(
+            {},
+            usage={
+                "prompt_tokens": 100,
+                "completion_tokens": 10,
+                "total_tokens": 110,
+                "prompt_tokens_details": {"cached_tokens": 40},
+            },
+        ),
+        make_chunk(
+            {},
+            finish_reason="stop",
+            usage={
+                "prompt_tokens": 130,
+                "completion_tokens": 30,
+                "total_tokens": 160,
+                "prompt_tokens_details": {"cached_tokens": 40},
+                "completion_tokens_details": {"reasoning_tokens": 8},
+            },
+        ),
+    ]
+
+    usage = accumulate_chunks(chunks).usage
+
+    assert usage is not None
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (130, 30, 160)
+    assert usage.prompt_tokens_details is not None
+    assert usage.prompt_tokens_details.cached_tokens == 40
+    assert usage.completion_tokens_details is not None
+    assert usage.completion_tokens_details.reasoning_tokens == 8
+
+
+def test_two_interleaved_streams_keep_usage_accounts_separate() -> None:
+    stream_a = [
+        make_chunk(
+            {"content": "A1"},
+            usage={
+                "prompt_tokens": 500,
+                "completion_tokens": 10,
+                "total_tokens": 510,
+                "prompt_tokens_details": {"cached_tokens": 400, "cache_write_tokens": 50},
+            },
+        ),
+        make_chunk(
+            {"content": "A2"},
+            finish_reason="stop",
+            usage={
+                "prompt_tokens": 500,
+                "completion_tokens": 60,
+                "total_tokens": 560,
+                "completion_tokens_details": {"reasoning_tokens": 12},
+                "inference_geo": "us",
+            },
+        ),
+    ]
+    stream_b = [
+        make_chunk(
+            {"content": "B1"},
+            usage={
+                "prompt_tokens": 80,
+                "completion_tokens": 5,
+                "total_tokens": 85,
+                "completion_tokens_details": {"reasoning_tokens": 30, "audio_tokens": 4},
+                "server_tool_use": {"web_search_requests": 2},
+            },
+        ),
+        make_chunk(
+            {"content": "B2"},
+            finish_reason="stop",
+            usage={
+                "prompt_tokens": 120,
+                "completion_tokens": 90,
+                "total_tokens": 210,
+                "prompt_tokens_details": {"cached_tokens": 10},
+                "server_tool_use": {"web_search_requests": 5},
+                "inference_geo": "global",
+            },
+        ),
+    ]
+
+    accumulator_a = ChatCompletionAccumulator()
+    accumulator_b = ChatCompletionAccumulator()
+    for chunk_a, chunk_b in zip(stream_a, stream_b, strict=True):
+        accumulator_a.add(chunk_a)
+        accumulator_b.add(chunk_b)
+
+    usage_a = accumulator_a.completion.usage
+    usage_b = accumulator_b.completion.usage
+    assert usage_a is not None
+    assert usage_b is not None
+
+    assert (usage_a.prompt_tokens, usage_a.completion_tokens, usage_a.total_tokens) == (500, 60, 560)
+    assert usage_a.prompt_tokens_details is not None
+    assert usage_a.prompt_tokens_details.cached_tokens == 400
+    assert usage_a.prompt_tokens_details.cache_write_tokens == 50
+    assert usage_a.completion_tokens_details is not None
+    assert usage_a.completion_tokens_details.reasoning_tokens == 12
+    assert usage_a.completion_tokens_details.audio_tokens is None
+    assert usage_a.inference_geo == "us"
+    assert usage_a.server_tool_use is None
+
+    assert (usage_b.prompt_tokens, usage_b.completion_tokens, usage_b.total_tokens) == (120, 90, 210)
+    assert usage_b.prompt_tokens_details is not None
+    assert usage_b.prompt_tokens_details.cached_tokens == 10
+    assert usage_b.completion_tokens_details is not None
+    assert usage_b.completion_tokens_details.reasoning_tokens == 30
+    assert usage_b.completion_tokens_details.audio_tokens == 4
+    assert usage_b.inference_geo == "global"
+    assert usage_b.server_tool_use is not None
+    assert usage_b.server_tool_use.web_search_requests == 5
+
+    assert usage_a.prompt_tokens_details is not None
+    assert usage_b.prompt_tokens_details is not None
+    assert usage_a.prompt_tokens_details.cached_tokens != usage_b.prompt_tokens_details.cached_tokens
+
+
+def test_usage_merge_unions_nested_provider_extension_breakdowns() -> None:
+    chunks = [
+        make_chunk(
+            {},
+            usage={
+                "prompt_tokens": 200,
+                "completion_tokens": 0,
+                "total_tokens": 200,
+                "prompt_tokens_details": {
+                    "cached_tokens": 120,
+                    "cache_write_tokens": 30,
+                    "cache_creation_token_details": {"ephemeral_5m_input_tokens": 20},
+                },
+            },
+        ),
+        make_chunk(
+            {},
+            finish_reason="stop",
+            usage={
+                "prompt_tokens": 200,
+                "completion_tokens": 40,
+                "total_tokens": 240,
+                "prompt_tokens_details": {
+                    "cache_creation_token_details": {"ephemeral_1h_input_tokens": 10},
+                },
+                "completion_tokens_details": {"image_tokens": 7, "audio_tokens": 3},
+                "server_tool_use": {"web_search_requests": 2},
+            },
+        ),
+    ]
+
+    usage = accumulate_chunks(chunks).usage
+
+    assert usage is not None
+    prompt_details = usage.prompt_tokens_details
+    assert prompt_details is not None
+    assert prompt_details.cached_tokens == 120
+    assert prompt_details.cache_write_tokens == 30
+    assert prompt_details.cache_creation_token_details is not None
+    assert prompt_details.cache_creation_token_details.ephemeral_5m_input_tokens == 20
+    assert prompt_details.cache_creation_token_details.ephemeral_1h_input_tokens == 10
+    completion_details = usage.completion_tokens_details
+    assert completion_details is not None
+    assert completion_details.image_tokens == 7
+    assert completion_details.audio_tokens == 3
+    assert usage.server_tool_use is not None
+    assert usage.server_tool_use.web_search_requests == 2
+
+
+def test_usage_merge_does_not_mutate_source_chunks_or_prior_completion() -> None:
+    first = make_chunk(
+        {"content": "a"},
+        finish_reason="stop",
+        usage={
+            "prompt_tokens": 100,
+            "completion_tokens": 1,
+            "total_tokens": 101,
+            "prompt_tokens_details": {"cached_tokens": 40},
+        },
+    )
+    accumulator = ChatCompletionAccumulator()
+    accumulator.add(first)
+    first_completion = accumulator.completion
+    assert first_completion.usage is not None
+    assert first_completion.usage.completion_tokens == 1
+    assert first_completion.usage.prompt_tokens_details is not None
+    assert first_completion.usage.prompt_tokens_details.cached_tokens == 40
+
+    second = make_chunk(
+        choices=False,
+        usage={"prompt_tokens": 100, "completion_tokens": 2, "total_tokens": 102},
+    )
+    accumulator.add(second)
+    merged = accumulator.completion
+
+    assert merged.usage is not None
+    assert merged.usage.completion_tokens == 2
+    assert merged.usage.prompt_tokens_details is not None
+    assert merged.usage.prompt_tokens_details.cached_tokens == 40
+    assert first_completion.usage is not None
+    assert first_completion.usage.completion_tokens == 1
+    assert first.usage is not None
+    assert first.usage.completion_tokens == 1
+    assert first.usage.prompt_tokens_details is not None
+    assert first.usage.prompt_tokens_details.cached_tokens == 40
+    assert second.usage is not None
+    assert second.usage.completion_tokens == 2

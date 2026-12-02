@@ -45,6 +45,47 @@ def _merge_extra_content(target: dict[str, Any], update: dict[str, Any]) -> None
             target[key] = copy.deepcopy(value)
 
 
+def _merge_usage_mapping(target: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
+    """Union two dumped usage objects under cumulative-snapshot rules.
+
+    Every usage-bearing chunk restates the counters for the request so far, so the same tokens are
+    repeated across chunks. Integer counters are combined with ``max`` instead of being summed:
+    adding snapshots would count the cached prefix and the earlier output tokens again. Nested
+    breakdown objects (``prompt_tokens_details``, ``completion_tokens_details`` and their
+    extensions) are merged key by key, which unions the categories reported across chunks, such as
+    cached and reasoning tokens. ``None`` means the chunk did not report the field and never clears
+    a value already folded in. Other scalars (``inference_geo``) take the later value.
+    """
+    for key, value in update.items():
+        if value is None:
+            continue
+        existing = target.get(key)
+        if isinstance(value, dict):
+            if isinstance(existing, dict):
+                _merge_usage_mapping(existing, value)
+            else:
+                target[key] = copy.deepcopy(value)
+        elif type(value) is int and type(existing) is int:
+            target[key] = max(existing, value)
+        else:
+            target[key] = copy.deepcopy(value)
+    return target
+
+
+def _merge_completion_usage(accumulated: CompletionUsage | None, incoming: CompletionUsage) -> CompletionUsage:
+    """Fold one chunk's usage into the running usage without dropping earlier breakdown fields.
+
+    The merged model is rebuilt from dumped data, so the incoming chunk's usage and any completion
+    assembled before this chunk keep their own objects and are never mutated. Each accumulator owns
+    its merged model, so interleaved streams never share usage state.
+    """
+    merged = _merge_usage_mapping(
+        accumulated.model_dump() if accumulated is not None else {},
+        incoming.model_dump(),
+    )
+    return CompletionUsage.model_validate(merged)
+
+
 @dataclass
 class _ToolCallState:
     id: str | None = None
@@ -107,8 +148,11 @@ class ChatCompletionAccumulator:
     Tool-call fragments are grouped by their ``index`` and their ``arguments`` are concatenated; a
     fragment that carries a new id and a name at an index already in use starts another call.
     ``extra_content`` is merged key by key: lists are joined, and a later chunk replaces any other
-    value of a repeated key. Audio output is not aggregated. The completion is built once and reused
-    until another chunk is added.
+    value of a repeated key. Usage is folded chunk by chunk as well: breakdown fields are unioned
+    across chunks and cumulative counters take the largest reported value instead of being summed,
+    so a cached or reasoning breakdown first seen in an earlier chunk survives a later usage-only
+    chunk. Audio output is not aggregated. The completion is built once and reused until another
+    chunk is added.
 
     Example:
         >>> accumulator = ChatCompletionAccumulator()
@@ -138,7 +182,7 @@ class ChatCompletionAccumulator:
         self._system_fingerprint = chunk.system_fingerprint or self._system_fingerprint
         self._service_tier = chunk.service_tier or self._service_tier
         if chunk.usage is not None:
-            self._usage = chunk.usage
+            self._usage = _merge_completion_usage(self._usage, chunk.usage)
 
         for choice in chunk.choices:
             state = self._choices.setdefault(choice.index, _ChoiceState())

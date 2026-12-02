@@ -160,7 +160,7 @@ for chunk in completion(
 messages.append(accumulator.completion.choices[0].message)
 ```
 
-`accumulate_chunks` and `aaccumulate_chunks` do the same for a whole stream in one call. Tool-call fragments are grouped by `index` and their `arguments` are joined; a repeated `extra_content` list is joined, and any other repeated key keeps its latest value. Reading `completion` before every choice has a `finish_reason` raises `ValueError`, since a partial turn is not safe to replay. Audio output is not aggregated.
+`accumulate_chunks` and `aaccumulate_chunks` do the same for a whole stream in one call. Tool-call fragments are grouped by `index` and their `arguments` are joined; a repeated `extra_content` list is joined, and any other repeated key keeps its latest value. Usage is folded chunk by chunk as well: breakdown fields such as `cached_tokens` and `reasoning_tokens` are unioned across chunks, and the cumulative token counts take the largest reported value instead of being summed, so repeated usage snapshots never bill the same tokens twice and a breakdown first seen in an earlier chunk survives a later usage-only chunk. Reading `completion` before every choice has a `finish_reason` raises `ValueError`, since a partial turn is not safe to replay. Audio output is not aggregated.
 
 ## Multiple Choices
 
